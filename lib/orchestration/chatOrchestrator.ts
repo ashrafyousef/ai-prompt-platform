@@ -13,6 +13,11 @@ import { sanitizeUserInput } from "@/lib/security";
 import { captureError } from "@/lib/sentry";
 import { AgentConfig, Message, Prisma } from "@prisma/client";
 import { resolveWorkspaceAccessForUser } from "@/lib/workspaceAccess";
+import {
+  assertProjectChatGateResultFor,
+  resolveProjectChatAccess,
+  type ProjectChatGateResult,
+} from "@/lib/projectChatGate";
 import { canViewAgentForActor } from "@/lib/agentScope";
 import { buildEffectiveAgentConfig } from "@/lib/agentEffectiveConfig";
 import type { KnowledgeInjectionMeta } from "@/lib/knowledgeInjection";
@@ -33,6 +38,12 @@ type AgentContract = {
 
 export async function prepareOrchestrator(params: {
   userId: string;
+  /**
+   * Result of resolveProjectChatAccess for this exact user and session. Required by type so
+   * no caller can skip the gate; verified again below before any message insert, history
+   * load, summarization or provider call.
+   */
+  projectChatAccess: ProjectChatGateResult;
   sessionId: string;
   agentId: string;
   text: string;
@@ -54,6 +65,11 @@ export async function prepareOrchestrator(params: {
     turnId,
     skipUserInsert,
   } = params;
+  assertProjectChatGateResultFor(params.projectChatAccess, {
+    userId,
+    sessionId,
+    purpose: "send",
+  });
   const text = sanitizeUserInput(params.text);
 
   const [workspaceAccess, session, agent] = await Promise.all([
@@ -482,7 +498,12 @@ export async function runOrchestrator(params: {
   regenOfId?: string;
 }) {
   const { userId, sessionId, agentId, text } = params;
-  const prep = await prepareOrchestrator(params);
+  const projectChatAccess = await resolveProjectChatAccess({
+    userId,
+    sessionId,
+    purpose: "send",
+  });
+  const prep = await prepareOrchestrator({ ...params, projectChatAccess });
 
   const { content: responseText, rawUsage } = await createChatCompletion(prep.messages, {
     temperature: prep.agent.temperature,

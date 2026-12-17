@@ -27,6 +27,12 @@ import type { ModelProvider, UserRole } from "@/lib/models";
 import { validateSendTimeModelPreferences } from "@/lib/chatAgentModelRules";
 import { captureError } from "@/lib/sentry";
 import { logJson } from "@/lib/logger";
+import {
+  ProjectChatUnavailableError,
+  resolveProjectChatAccess,
+  PROJECT_CHAT_UNAVAILABLE_CODE,
+  PROJECT_CHAT_UNAVAILABLE_MESSAGE,
+} from "@/lib/projectChatGate";
 import { effectiveRequiresStructuredOutput } from "@/lib/agentModelPolicy";
 import { governedOptionsToUiSummaries, routeModel } from "@/lib/modelRouter";
 import type { RouterMode } from "@/lib/modelRoutingTypes";
@@ -220,6 +226,24 @@ export async function POST(req: NextRequest) {
     }
 
     const payload = sendSchema.parse(await req.json());
+
+    // Slice 0: verify session ownership and current project authority FIRST, before any
+    // content-bearing lookup (retry/regeneration sources, image resolution) or provider work.
+    const projectChatAccess = await resolveProjectChatAccess({
+      userId,
+      sessionId: payload.sessionId,
+      purpose: "send",
+    });
+    if (payload.editedFromId) {
+      const editedSource = await db.message.findFirst({
+        where: { id: payload.editedFromId, sessionId: payload.sessionId, userId },
+        select: { id: true },
+      });
+      if (!editedSource) {
+        return NextResponse.json({ error: "Invalid edit reference." }, { status: 400 });
+      }
+    }
+
     if (payload.imageUrls && payload.imageUrls.length > 4) {
       return NextResponse.json(
         { error: "You can attach up to 4 images per message." },
@@ -333,6 +357,7 @@ export async function POST(req: NextRequest) {
 
     const prepared = await prepareOrchestrator({
       userId,
+      projectChatAccess,
       ...payload,
       turnId: effectiveTurnId,
       skipUserInsert: skipUserInsertForAttemptFlow,
@@ -609,6 +634,18 @@ export async function POST(req: NextRequest) {
       },
     });
   } catch (error) {
+    if (error instanceof ProjectChatUnavailableError) {
+      logJson("info", {
+        route: "/api/chat/send",
+        userId: userIdForLogs,
+        status: "project_chat_denied",
+        latencyMs: Date.now() - start,
+      });
+      return NextResponse.json(
+        { error: PROJECT_CHAT_UNAVAILABLE_MESSAGE, code: PROJECT_CHAT_UNAVAILABLE_CODE },
+        { status: 404 }
+      );
+    }
     if (isConflictLike(error)) {
       return NextResponse.json(
         { error: "Another assistant attempt for this turn is already in progress." },

@@ -25,6 +25,17 @@ const db = {
   $transaction: vi.fn(),
 };
 
+// Slice 0: these tests cover unrelated send-route behavior for an ordinary quick chat, and
+// the orchestrator is mocked, so the gate resolves to a plain "none" result here. The gate
+// itself is covered by tests/projectChatGate.test.ts and tests/chatSendRoute.projectGate.test.ts.
+vi.mock("@/lib/projectChatGate", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/projectChatGate")>();
+  return {
+    ...actual,
+    resolveProjectChatAccess: vi.fn(async () => ({ mode: "none", projectId: null, actor: null })),
+  };
+});
+
 vi.mock("next/server", () => ({
   NextResponse: {
     json: (body: unknown, init?: { status?: number }) => ({

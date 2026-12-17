@@ -3,6 +3,7 @@ import { z } from "zod";
 import { randomUUID } from "crypto";
 import { authErrorStatus, requireUserIdWithWorkspace } from "@/lib/auth";
 import { db } from "@/lib/db";
+import { isProjectConversation } from "@/lib/projectChatGate";
 
 const schema = z.object({
   sessionId: z.string().min(1),
@@ -15,10 +16,17 @@ export async function POST(req: NextRequest) {
 
     const session = await db.chatSession.findFirst({
       where: { id: payload.sessionId, userId },
-      select: { id: true },
+      select: { id: true, projectId: true, originProjectId: true },
     });
     if (!session) {
       return NextResponse.json({ error: "Session not found." }, { status: 404 });
+    }
+    // Public share links bypass authorization, so project conversations are never shared.
+    if (isProjectConversation(session)) {
+      return NextResponse.json(
+        { error: "Project conversations can't be shared." },
+        { status: 403 }
+      );
     }
 
     const share = await db.sharedChat.create({

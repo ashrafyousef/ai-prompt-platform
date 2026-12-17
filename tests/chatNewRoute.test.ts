@@ -215,6 +215,7 @@ describe("POST /api/chat/new", () => {
       data: {
         userId,
         projectId,
+        originProjectId: projectId,
         title: "New Chat",
       },
     });
@@ -229,6 +230,15 @@ describe("POST /api/chat/new", () => {
 
     expect(res.status).toBe(404);
     expect(body.error).toBe("Project not found.");
+    expect(db.chatSession.create).not.toHaveBeenCalled();
+  });
+
+  it("does not create a chat on an archived project", async () => {
+    db.project.findFirst.mockResolvedValue({ ...projectRow(), status: "ARCHIVED" as const });
+    const { POST } = await import("@/app/api/chat/new/route");
+    const res = await POST(makePostRequest({ projectId }));
+
+    expect(res.status).toBe(403);
     expect(db.chatSession.create).not.toHaveBeenCalled();
   });
 

@@ -275,6 +275,10 @@ model ChatSession {
   id        String    @id @default(cuid())
   userId    String
   projectId String?
+  // Durable project origin. Plain column, deliberately NO foreign key: it must survive
+  // project deletion (projectId is SetNull). Written with projectId at creation and kept
+  // first-write-wins by a database trigger (see migration 20261205120000).
+  originProjectId String?
   title     String    @default("New Chat")
   summary   String?
   createdAt DateTime  @default(now())
@@ -287,6 +291,7 @@ model ChatSession {
   @@index([userId, updatedAt])
   @@index([userId])
   @@index([projectId, userId, updatedAt])
+  @@index([originProjectId])
 }
 
 model Message {

@@ -86,16 +86,20 @@ export async function POST(req: NextRequest) {
       !canViewProjectForActor(
         actor,
         toProjectAccessTargetFromAssignments(project, project.teamAssignments),
-        { includeArchivedProjects: true }
+        // A fresh project chat is only appropriate while the project still accepts work.
+        { includeArchivedProjects: false }
       )
     ) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
+    // projectId and originProjectId are written together; the origin marker survives
+    // project deletion (projectId is SetNull).
     const session = await db.chatSession.create({
       data: {
         userId: auth.userId,
         projectId: project.id,
+        originProjectId: project.id,
         title: "New Chat",
       },
     });

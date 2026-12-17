@@ -63,8 +63,15 @@ export async function requireProjectActorContext(): Promise<ProjectActor> {
     throw new Error("Unauthorized");
   }
 
-  const userId = session.user.id;
+  return resolveProjectActorForUserId(session.user.id);
+}
 
+/**
+ * Same DB-backed resolution as {@link requireProjectActorContext}, keyed by an already
+ * authenticated user id. Used by server code that has a userId but no request session
+ * (for example the chat access gate). Throws Forbidden for invalid actors.
+ */
+export async function resolveProjectActorForUserId(userId: string): Promise<ProjectActor> {
   const user = await db.user.findUnique({
     where: { id: userId },
     select: {

@@ -3,6 +3,13 @@ import { db } from "@/lib/db";
 import { authErrorStatus, requireUserIdWithWorkspace } from "@/lib/auth";
 import { serializeChatHistoryMessage } from "@/lib/chatHistoryMessages";
 import { selectVisibleChatMessages } from "@/lib/chatVisibleMessages";
+import {
+  PROJECT_CHAT_UNAVAILABLE_CODE,
+  PROJECT_CHAT_UNAVAILABLE_MESSAGE,
+  ProjectChatUnavailableError,
+  filterSessionsForProjectAccess,
+  resolveProjectChatAccess,
+} from "@/lib/projectChatGate";
 
 export const dynamic = "force-dynamic";
 
@@ -32,8 +39,14 @@ export async function GET(req: NextRequest) {
         orderBy: { updatedAt: "desc" },
         take: 100,
       });
-      return NextResponse.json({ sessions });
+      // Project and detached chats are listed only while currently readable with pilot authority.
+      return NextResponse.json({
+        sessions: await filterSessionsForProjectAccess(userId, sessions),
+      });
     }
+
+    // Verify ownership and current project authority before any message query.
+    await resolveProjectChatAccess({ userId, sessionId, purpose: "read" });
 
     const messages = await db.message.findMany({
       where: { sessionId, userId },
@@ -46,6 +59,12 @@ export async function GET(req: NextRequest) {
       messages: selectVisibleChatMessages(messages).map(serializeChatHistoryMessage),
     });
   } catch (error) {
+    if (error instanceof ProjectChatUnavailableError) {
+      return NextResponse.json(
+        { error: PROJECT_CHAT_UNAVAILABLE_MESSAGE, code: PROJECT_CHAT_UNAVAILABLE_CODE },
+        { status: 404 }
+      );
+    }
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Failed to get history." },
       { status: authErrorStatus(error, 500) }
