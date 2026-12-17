@@ -1,0 +1,1729 @@
+diff --git a/app/api/chat/history/route.ts b/app/api/chat/history/route.ts
+index a860a3c..ce2f99e 100644
+--- a/app/api/chat/history/route.ts
++++ b/app/api/chat/history/route.ts
+@@ -3,6 +3,13 @@ import { db } from "@/lib/db";
+ import { authErrorStatus, requireUserIdWithWorkspace } from "@/lib/auth";
+ import { serializeChatHistoryMessage } from "@/lib/chatHistoryMessages";
+ import { selectVisibleChatMessages } from "@/lib/chatVisibleMessages";
++import {
++  PROJECT_CHAT_UNAVAILABLE_CODE,
++  PROJECT_CHAT_UNAVAILABLE_MESSAGE,
++  ProjectChatUnavailableError,
++  filterSessionsForProjectAccess,
++  resolveProjectChatAccess,
++} from "@/lib/projectChatGate";
+ 
+ export const dynamic = "force-dynamic";
+ 
+@@ -32,9 +39,15 @@ export async function GET(req: NextRequest) {
+         orderBy: { updatedAt: "desc" },
+         take: 100,
+       });
+-      return NextResponse.json({ sessions });
++      // Project and detached chats are listed only while currently readable with pilot authority.
++      return NextResponse.json({
++        sessions: await filterSessionsForProjectAccess(userId, sessions),
++      });
+     }
+ 
++    // Verify ownership and current project authority before any message query.
++    await resolveProjectChatAccess({ userId, sessionId, purpose: "read" });
++
+     const messages = await db.message.findMany({
+       where: { sessionId, userId },
+       orderBy: { createdAt: "asc" },
+@@ -46,6 +59,12 @@ export async function GET(req: NextRequest) {
+       messages: selectVisibleChatMessages(messages).map(serializeChatHistoryMessage),
+     });
+   } catch (error) {
++    if (error instanceof ProjectChatUnavailableError) {
++      return NextResponse.json(
++        { error: PROJECT_CHAT_UNAVAILABLE_MESSAGE, code: PROJECT_CHAT_UNAVAILABLE_CODE },
++        { status: 404 }
++      );
++    }
+     return NextResponse.json(
+       { error: error instanceof Error ? error.message : "Failed to get history." },
+       { status: authErrorStatus(error, 500) }
+diff --git a/app/api/chat/new/route.ts b/app/api/chat/new/route.ts
+index 60205e9..fbf40ad 100644
+--- a/app/api/chat/new/route.ts
++++ b/app/api/chat/new/route.ts
+@@ -86,16 +86,20 @@ export async function POST(req: NextRequest) {
+       !canViewProjectForActor(
+         actor,
+         toProjectAccessTargetFromAssignments(project, project.teamAssignments),
+-        { includeArchivedProjects: true }
++        // A fresh project chat is only appropriate while the project still accepts work.
++        { includeArchivedProjects: false }
+       )
+     ) {
+       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+     }
+ 
++    // projectId and originProjectId are written together; the origin marker survives
++    // project deletion (projectId is SetNull).
+     const session = await db.chatSession.create({
+       data: {
+         userId: auth.userId,
+         projectId: project.id,
++        originProjectId: project.id,
+         title: "New Chat",
+       },
+     });
+diff --git a/app/api/chat/send/route.ts b/app/api/chat/send/route.ts
+index 3caa25f..9dd09f6 100644
+--- a/app/api/chat/send/route.ts
++++ b/app/api/chat/send/route.ts
+@@ -27,6 +27,12 @@ import type { ModelProvider, UserRole } from "@/lib/models";
+ import { validateSendTimeModelPreferences } from "@/lib/chatAgentModelRules";
+ import { captureError } from "@/lib/sentry";
+ import { logJson } from "@/lib/logger";
++import {
++  ProjectChatUnavailableError,
++  resolveProjectChatAccess,
++  PROJECT_CHAT_UNAVAILABLE_CODE,
++  PROJECT_CHAT_UNAVAILABLE_MESSAGE,
++} from "@/lib/projectChatGate";
+ import { effectiveRequiresStructuredOutput } from "@/lib/agentModelPolicy";
+ import { governedOptionsToUiSummaries, routeModel } from "@/lib/modelRouter";
+ import type { RouterMode } from "@/lib/modelRoutingTypes";
+@@ -220,6 +226,24 @@ export async function POST(req: NextRequest) {
+     }
+ 
+     const payload = sendSchema.parse(await req.json());
++
++    // Slice 0: verify session ownership and current project authority FIRST, before any
++    // content-bearing lookup (retry/regeneration sources, image resolution) or provider work.
++    const projectChatAccess = await resolveProjectChatAccess({
++      userId,
++      sessionId: payload.sessionId,
++      purpose: "send",
++    });
++    if (payload.editedFromId) {
++      const editedSource = await db.message.findFirst({
++        where: { id: payload.editedFromId, sessionId: payload.sessionId, userId },
++        select: { id: true },
++      });
++      if (!editedSource) {
++        return NextResponse.json({ error: "Invalid edit reference." }, { status: 400 });
++      }
++    }
++
+     if (payload.imageUrls && payload.imageUrls.length > 4) {
+       return NextResponse.json(
+         { error: "You can attach up to 4 images per message." },
+@@ -333,6 +357,7 @@ export async function POST(req: NextRequest) {
+ 
+     const prepared = await prepareOrchestrator({
+       userId,
++      projectChatAccess,
+       ...payload,
+       turnId: effectiveTurnId,
+       skipUserInsert: skipUserInsertForAttemptFlow,
+@@ -609,6 +634,18 @@ export async function POST(req: NextRequest) {
+       },
+     });
+   } catch (error) {
++    if (error instanceof ProjectChatUnavailableError) {
++      logJson("info", {
++        route: "/api/chat/send",
++        userId: userIdForLogs,
++        status: "project_chat_denied",
++        latencyMs: Date.now() - start,
++      });
++      return NextResponse.json(
++        { error: PROJECT_CHAT_UNAVAILABLE_MESSAGE, code: PROJECT_CHAT_UNAVAILABLE_CODE },
++        { status: 404 }
++      );
++    }
+     if (isConflictLike(error)) {
+       return NextResponse.json(
+         { error: "Another assistant attempt for this turn is already in progress." },
+diff --git a/app/api/chat/share/route.ts b/app/api/chat/share/route.ts
+index f9a2057..cb3973a 100644
+--- a/app/api/chat/share/route.ts
++++ b/app/api/chat/share/route.ts
+@@ -3,6 +3,7 @@ import { z } from "zod";
+ import { randomUUID } from "crypto";
+ import { authErrorStatus, requireUserIdWithWorkspace } from "@/lib/auth";
+ import { db } from "@/lib/db";
++import { isProjectConversation } from "@/lib/projectChatGate";
+ 
+ const schema = z.object({
+   sessionId: z.string().min(1),
+@@ -15,11 +16,18 @@ export async function POST(req: NextRequest) {
+ 
+     const session = await db.chatSession.findFirst({
+       where: { id: payload.sessionId, userId },
+-      select: { id: true },
++      select: { id: true, projectId: true, originProjectId: true },
+     });
+     if (!session) {
+       return NextResponse.json({ error: "Session not found." }, { status: 404 });
+     }
++    // Public share links bypass authorization, so project conversations are never shared.
++    if (isProjectConversation(session)) {
++      return NextResponse.json(
++        { error: "Project conversations can't be shared." },
++        { status: 403 }
++      );
++    }
+ 
+     const share = await db.sharedChat.create({
+       data: {
+diff --git a/app/api/chat/title/route.ts b/app/api/chat/title/route.ts
+index bca2a8f..5d3c956 100644
+--- a/app/api/chat/title/route.ts
++++ b/app/api/chat/title/route.ts
+@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
+ import { z } from "zod";
+ import { db } from "@/lib/db";
+ import { authErrorStatus, requireUserIdWithWorkspace } from "@/lib/auth";
++import {
++  PROJECT_CHAT_UNAVAILABLE_CODE,
++  PROJECT_CHAT_UNAVAILABLE_MESSAGE,
++  ProjectChatUnavailableError,
++  resolveProjectChatAccess,
++} from "@/lib/projectChatGate";
+ 
+ const schema = z.object({
+   sessionId: z.string().min(1),
+@@ -13,13 +19,9 @@ export async function PATCH(req: NextRequest) {
+     const { userId } = await requireUserIdWithWorkspace();
+     const body = schema.parse(await req.json());
+ 
+-    const session = await db.chatSession.findFirst({
+-      where: { id: body.sessionId, userId },
+-      select: { id: true },
+-    });
+-    if (!session) {
+-      return NextResponse.json({ error: "Session not found." }, { status: 404 });
+-    }
++    // The gate verifies ownership and project authority; missing, foreign and denied sessions
++    // all produce the same generic 404 below.
++    await resolveProjectChatAccess({ userId, sessionId: body.sessionId, purpose: "read" });
+ 
+     const updated = await db.chatSession.update({
+       where: { id: body.sessionId },
+@@ -28,6 +30,12 @@ export async function PATCH(req: NextRequest) {
+ 
+     return NextResponse.json({ session: updated });
+   } catch (error) {
++    if (error instanceof ProjectChatUnavailableError) {
++      return NextResponse.json(
++        { error: PROJECT_CHAT_UNAVAILABLE_MESSAGE, code: PROJECT_CHAT_UNAVAILABLE_CODE },
++        { status: 404 }
++      );
++    }
+     return NextResponse.json(
+       { error: error instanceof Error ? error.message : "Failed to update title." },
+       { status: authErrorStatus(error, 400) }
+diff --git a/app/share/[id]/page.tsx b/app/share/[id]/page.tsx
+index 8dd043a..939297d 100644
+--- a/app/share/[id]/page.tsx
++++ b/app/share/[id]/page.tsx
+@@ -1,6 +1,7 @@
+ import { notFound } from "next/navigation";
+ import ReactMarkdown from "react-markdown";
+ import { db } from "@/lib/db";
++import { isProjectConversation } from "@/lib/projectChatGate";
+ 
+ type Props = {
+   params: { id: string };
+@@ -11,31 +12,36 @@ export default async function SharePage({ params, searchParams }: Props) {
+   const token = searchParams.token;
+   if (!token) notFound();
+ 
++  // Look up the share and the session's project references WITHOUT selecting any messages.
+   const share = await db.sharedChat.findFirst({
+     where: {
+       id: params.id,
+       token,
+       OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+     },
+-    include: {
++    select: {
++      id: true,
+       session: {
+-        include: {
+-          messages: {
+-            orderBy: { createdAt: "asc" },
+-          },
+-        },
++        select: { id: true, title: true, projectId: true, originProjectId: true },
+       },
+     },
+   });
+ 
+   if (!share) notFound();
++  // Links to project (linked or detached) conversations are refused before any message is read.
++  if (isProjectConversation(share.session)) notFound();
++
++  const messages = await db.message.findMany({
++    where: { sessionId: share.session.id },
++    orderBy: { createdAt: "asc" },
++  });
+ 
+   return (
+     <main className="mx-auto min-h-screen w-full max-w-4xl px-6 py-8">
+       <h1 className="text-2xl font-semibold text-zinc-900">{share.session.title}</h1>
+       <p className="mt-1 text-xs text-zinc-500">Read-only shared conversation</p>
+       <div className="mt-6 space-y-4">
+-        {share.session.messages.map((message) => (
++        {messages.map((message) => (
+           <article
+             key={message.id}
+             className={`rounded-xl border p-4 ${
+diff --git a/docs/phase-slice0-project-origin-rollout.md b/docs/phase-slice0-project-origin-rollout.md
+new file mode 100644
+index 0000000..a121be9
+--- /dev/null
++++ b/docs/phase-slice0-project-origin-rollout.md
+@@ -0,0 +1,51 @@
++# Slice 0: durable project origin and the project chat access gate
++
++Status: implemented on branch `slice0-project-origin-gate` (cut from `a49879b`). Not deployed.
++Slice 1 (context injection) is not part of this change. Nothing here reads a flag: Slice 0 is always active.
++
++## What changed
++- `ChatSession.originProjectId` (nullable, no foreign key, indexed). Written with `projectId` by `/api/chat/new`; kept first-write-wins by a database trigger so it survives project deletion and workspace cascade.
++- `lib/projectChatGate.ts`: one gate used by send (including regenerate, retry and edit), history reads, session list and search, title, and share creation. The share page looks up the share and the session's project references without selecting messages, refuses project and detached conversations (including existing links), and only then reads messages.
++- The send route runs the gate before the edit/retry/regeneration lookups, token-limit checks and image resolution, and passes the issued result into `prepareOrchestrator`, which verifies it belongs to that exact user and session before any insert, history load, summarizer or provider call.
++- `editedFromId` is now bound to the session and user.
++- Missing, foreign-owned and inaccessible sessions return the same generic 404 (history, send, title); an accessible chat with no messages still returns 200 with an empty list.
++- Creating a project chat on an archived project is refused. Reads of archived projects follow the existing archive-view option.
++
++## Truth table
++| projectId | originProjectId | Result |
++|---|---|---|
++| set | null or equal | normal project rules (DB-backed actor, workspace, manager authority, status) |
++| set | different | denied and logged until resolved |
++| null | set | detached project chat: denied |
++| null | null | ordinary quick chat: unchanged |
++
++## Rollout order
++1. Establish the actual Beta time of migration `20260709180000_add_chat_session_project_link` (`_prisma_migrations.finished_at`). Do not assume July 9.
++2. Apply `20261205120000_add_chat_session_origin_project` to an isolated database first (for example a Neon branch), never the production database, and not through `npm run build`. The migration adds the column and index, backfills only missing markers, and installs the trigger. The file has no explicit BEGIN/COMMIT: single-transaction behavior under the intended migration runner is unverified (the SQL was only applied under `psql -1`).
++3. Deploy the application build containing the gate.
++4. Drain older instances, then re-run `scripts/sql/chat_session_origin_backfill.sql` (idempotent, fills only missing markers).
++5. Run `scripts/sql/chat_session_origin_verify.sql`. It fails on any linked session without a marker or any row where both IDs disagree; resolve those before relying on the gate. It also reports the unresolved candidate population.
++
++### Mixed-version window
++The trigger makes the marker correct for old writers and across project deletion, so marker correctness does not depend on a deletion freeze once the migration has committed. The only exposed instant is the migration transaction itself: project or workspace deletions committed immediately before its backfill statement cannot be recovered by it. Project deletion has no application code path, so the deployment owner (the person who can run database administration) should hold manual project and workspace deletions from step 2 until step 5 completes. Who that is must be named in the deployment record.
++
++## Rollback
++- Keep rolling back on the Slice 0 build line. The column and trigger stay in place; never drop them as part of a rollback.
++- A build that predates Slice 0 ignores the marker and would let detached chats and their share links render again. Before rolling back to such a build, run `scripts/sql/rollback_suspend_project_shares.sql` to remove existing share links to project and detached conversations. This does not stop the chat owner from reading or sending in a detached chat; if that matters, suspend project chat access until the Slice 0 checks return.
++- Disabling Slice 1 later must never remove Slice 0 checks. `tests/chatSendRoute.projectGate.test.ts` asserts the gate under every value of `PROJECT_CONTEXT_ENABLED`.
++
++## Historical uncertainty (to be recorded, not resolved by code)
++- Sessions with no project and no marker are a candidate population, not a finding: the schema has no trusted record separating a detached project chat from a quick chat.
++- Report two numbers separately: confirmed recoveries (for example from a Neon point-in-time branch or deletion records) and unresolved candidates (the verify script prints the count created since the actual link-migration time).
++- Treating unresolved candidates as ordinary chats is a residual-risk decision for the deployment owner. Do not treat every null-project session as restricted: that breaks legitimate quick chats.
++
++## Tests
++- `tests/projectChatGate.test.ts`: truth table, authority, archived, generic denial, brand check, list filter.
++- `tests/chatSendRoute.projectGate.test.ts`: send, regenerate, retry and edit denied before any lookup, provider call or insert; flag independence; foreign edit reference.
++- `tests/chatOrchestrator.projectGate.test.ts`: missing, forged, mismatched and read-purpose gate results rejected before any work.
++- `tests/projectChatSessionEntryPoints.test.ts`: history, list/search, share, share page, title; quick chats unaffected.
++- `tests/chatNewRoute.test.ts`: marker written with the link; archived project refused.
++- `scripts/sql/test-chat-session-origin.sh` (needs a Postgres server): backfill, idempotency, old writers, project deletion, workspace cascade, immutability, late linking, mismatch handling, and the rollback share-link exercise.
++
++## Not covered
++Authenticated desktop and mobile walkthrough; behavior against live Beta data; the deployed SHA. Message-level binding for retry and regeneration was already session- and user-bound before this change.
+diff --git a/lib/orchestration/chatOrchestrator.ts b/lib/orchestration/chatOrchestrator.ts
+index 6c62d62..122ad3c 100644
+--- a/lib/orchestration/chatOrchestrator.ts
++++ b/lib/orchestration/chatOrchestrator.ts
+@@ -13,6 +13,11 @@ import { sanitizeUserInput } from "@/lib/security";
+ import { captureError } from "@/lib/sentry";
+ import { AgentConfig, Message, Prisma } from "@prisma/client";
+ import { resolveWorkspaceAccessForUser } from "@/lib/workspaceAccess";
++import {
++  assertProjectChatGateResultFor,
++  resolveProjectChatAccess,
++  type ProjectChatGateResult,
++} from "@/lib/projectChatGate";
+ import { canViewAgentForActor } from "@/lib/agentScope";
+ import { buildEffectiveAgentConfig } from "@/lib/agentEffectiveConfig";
+ import type { KnowledgeInjectionMeta } from "@/lib/knowledgeInjection";
+@@ -33,6 +38,12 @@ type AgentContract = {
+ 
+ export async function prepareOrchestrator(params: {
+   userId: string;
++  /**
++   * Result of resolveProjectChatAccess for this exact user and session. Required by type so
++   * no caller can skip the gate; verified again below before any message insert, history
++   * load, summarization or provider call.
++   */
++  projectChatAccess: ProjectChatGateResult;
+   sessionId: string;
+   agentId: string;
+   text: string;
+@@ -54,6 +65,11 @@ export async function prepareOrchestrator(params: {
+     turnId,
+     skipUserInsert,
+   } = params;
++  assertProjectChatGateResultFor(params.projectChatAccess, {
++    userId,
++    sessionId,
++    purpose: "send",
++  });
+   const text = sanitizeUserInput(params.text);
+ 
+   const [workspaceAccess, session, agent] = await Promise.all([
+@@ -482,7 +498,12 @@ export async function runOrchestrator(params: {
+   regenOfId?: string;
+ }) {
+   const { userId, sessionId, agentId, text } = params;
+-  const prep = await prepareOrchestrator(params);
++  const projectChatAccess = await resolveProjectChatAccess({
++    userId,
++    sessionId,
++    purpose: "send",
++  });
++  const prep = await prepareOrchestrator({ ...params, projectChatAccess });
+ 
+   const { content: responseText, rawUsage } = await createChatCompletion(prep.messages, {
+     temperature: prep.agent.temperature,
+diff --git a/lib/projectActorContext.ts b/lib/projectActorContext.ts
+index 4aff21f..9ce5009 100644
+--- a/lib/projectActorContext.ts
++++ b/lib/projectActorContext.ts
+@@ -63,8 +63,15 @@ export async function requireProjectActorContext(): Promise<ProjectActor> {
+     throw new Error("Unauthorized");
+   }
+ 
+-  const userId = session.user.id;
++  return resolveProjectActorForUserId(session.user.id);
++}
+ 
++/**
++ * Same DB-backed resolution as {@link requireProjectActorContext}, keyed by an already
++ * authenticated user id. Used by server code that has a userId but no request session
++ * (for example the chat access gate). Throws Forbidden for invalid actors.
++ */
++export async function resolveProjectActorForUserId(userId: string): Promise<ProjectActor> {
+   const user = await db.user.findUnique({
+     where: { id: userId },
+     select: {
+diff --git a/lib/projectChatGate.ts b/lib/projectChatGate.ts
+new file mode 100644
+index 0000000..db7b10e
+--- /dev/null
++++ b/lib/projectChatGate.ts
+@@ -0,0 +1,218 @@
++import { db } from "@/lib/db";
++import { logJson } from "@/lib/logger";
++import {
++  canManageProjectForActor,
++  canViewProjectForActor,
++  projectTeamAssignmentAccessSelect,
++  toProjectAccessTargetFromAssignments,
++} from "@/lib/projectAccess";
++import { resolveProjectActorForUserId, type ProjectActor } from "@/lib/projectActorContext";
++
++/**
++ * Slice 0: one shared authorization gate for conversations that belong to a project.
++ *
++ * Project origin is read from the session itself (`projectId`, falling back to the durable
++ * `originProjectId` marker), never from whether the model received project material:
++ *
++ *   projectId  originProjectId  result
++ *   ---------  ---------------  ---------------------------------------------------------
++ *   set        null or equal    normal project rules (actor, workspace, authority, status)
++ *   set        different        discrepancy: denied until resolved (and logged)
++ *   null       set              detached project chat (project deleted): denied
++ *   null       null             ordinary quick chat: unchanged
++ *
++ * Denials are deliberately indistinguishable to the caller (one generic error).
++ */
++
++export const PROJECT_CHAT_UNAVAILABLE_MESSAGE = "This conversation is unavailable.";
++export const PROJECT_CHAT_UNAVAILABLE_CODE = "project_chat_unavailable";
++
++export class ProjectChatUnavailableError extends Error {
++  readonly code = PROJECT_CHAT_UNAVAILABLE_CODE;
++  constructor() {
++    super(PROJECT_CHAT_UNAVAILABLE_MESSAGE);
++    this.name = "ProjectChatUnavailableError";
++  }
++}
++
++export type ProjectChatPurpose = "send" | "read";
++
++const GATE_RESULT = Symbol("projectChatGateResult");
++
++export type ProjectChatGateResult = {
++  readonly [GATE_RESULT]: true;
++  readonly userId: string;
++  readonly sessionId: string;
++  readonly purpose: ProjectChatPurpose;
++  readonly mode: "none" | "project";
++  readonly projectId: string | null;
++  readonly actor: ProjectActor | null;
++};
++
++function issue(
++  input: Omit<ProjectChatGateResult, typeof GATE_RESULT>
++): ProjectChatGateResult {
++  return Object.freeze({ ...input, [GATE_RESULT]: true as const });
++}
++
++/**
++ * Downstream code (the orchestrator) must receive the exact result issued for the actor
++ * and session it is processing. A result for another user or session is rejected.
++ */
++export function assertProjectChatGateResultFor(
++  result: ProjectChatGateResult | undefined | null,
++  expected: { userId: string; sessionId: string; purpose?: ProjectChatPurpose }
++): asserts result is ProjectChatGateResult {
++  if (
++    !result ||
++    result[GATE_RESULT] !== true ||
++    result.userId !== expected.userId ||
++    result.sessionId !== expected.sessionId ||
++    (expected.purpose !== undefined && result.purpose !== expected.purpose)
++  ) {
++    throw new ProjectChatUnavailableError();
++  }
++}
++
++type SessionProjectRefs = {
++  projectId: string | null;
++  originProjectId: string | null;
++};
++
++export function isProjectConversation(session: SessionProjectRefs): boolean {
++  return Boolean(session.projectId || session.originProjectId);
++}
++
++function hasConflictingRefs(session: SessionProjectRefs): boolean {
++  return Boolean(
++    session.projectId &&
++      session.originProjectId &&
++      session.projectId !== session.originProjectId
++  );
++}
++
++const projectAccessSelect = {
++  id: true,
++  workspaceId: true,
++  status: true,
++  teamAssignments: { select: projectTeamAssignmentAccessSelect },
++} as const;
++
++async function resolveManagerActor(userId: string): Promise<ProjectActor | null> {
++  try {
++    const actor = await resolveProjectActorForUserId(userId);
++    // Pilot authority is enforced independently of general project read access.
++    return canManageProjectForActor(actor) ? actor : null;
++  } catch {
++    return null;
++  }
++}
++
++/**
++ * Verifies session ownership and current workspace/project authority.
++ * - "send": archived projects are denied.
++ * - "read": archived projects follow the existing archive-view option.
++ * Missing, foreign-owned and denied sessions all raise the same generic unavailable error.
++ */
++export async function resolveProjectChatAccess(params: {
++  userId: string;
++  sessionId: string;
++  purpose: ProjectChatPurpose;
++}): Promise<ProjectChatGateResult> {
++  const { userId, sessionId, purpose } = params;
++
++  const session = await db.chatSession.findFirst({
++    where: { id: sessionId, userId },
++    select: { id: true, projectId: true, originProjectId: true },
++  });
++  // Missing and foreign-owned sessions are indistinguishable from denied project chats.
++  if (!session) throw new ProjectChatUnavailableError();
++
++  if (!isProjectConversation(session)) {
++    return issue({ userId, sessionId, purpose, mode: "none", projectId: null, actor: null });
++  }
++
++  if (hasConflictingRefs(session)) {
++    logJson("warn", {
++      route: "projectChatGate",
++      status: "origin_discrepancy",
++      sessionId,
++    });
++    throw new ProjectChatUnavailableError();
++  }
++
++  // Detached project chat: the project is gone but the origin marker remains.
++  if (!session.projectId) throw new ProjectChatUnavailableError();
++
++  const actor = await resolveManagerActor(userId);
++  if (!actor) throw new ProjectChatUnavailableError();
++
++  const project = await db.project.findFirst({
++    where: { id: session.projectId, workspaceId: actor.workspaceId },
++    select: projectAccessSelect,
++  });
++  if (!project) throw new ProjectChatUnavailableError();
++
++  const allowed = canViewProjectForActor(
++    actor,
++    toProjectAccessTargetFromAssignments(project, project.teamAssignments),
++    { includeArchivedProjects: purpose === "read" }
++  );
++  if (!allowed) throw new ProjectChatUnavailableError();
++
++  return issue({
++    userId,
++    sessionId,
++    purpose,
++    mode: "project",
++    projectId: project.id,
++    actor,
++  });
++}
++
++/**
++ * Session-list filter: quick chats pass untouched; project and detached chats appear only
++ * while the actor can currently read the project with pilot authority.
++ */
++export async function filterSessionsForProjectAccess<T extends SessionProjectRefs>(
++  userId: string,
++  sessions: T[]
++): Promise<T[]> {
++  if (!sessions.some(isProjectConversation)) return sessions;
++
++  const quickOnly = () => sessions.filter((s) => !isProjectConversation(s));
++
++  const actor = await resolveManagerActor(userId);
++  if (!actor) return quickOnly();
++
++  const candidateIds = Array.from(
++    new Set(
++      sessions
++        .filter((s) => s.projectId && !hasConflictingRefs(s))
++        .map((s) => s.projectId as string)
++    )
++  );
++  const readable = new Set<string>();
++  if (candidateIds.length > 0) {
++    const projects = await db.project.findMany({
++      where: { id: { in: candidateIds }, workspaceId: actor.workspaceId },
++      select: projectAccessSelect,
++    });
++    for (const project of projects) {
++      if (
++        canViewProjectForActor(
++          actor,
++          toProjectAccessTargetFromAssignments(project, project.teamAssignments),
++          { includeArchivedProjects: true }
++        )
++      ) {
++        readable.add(project.id);
++      }
++    }
++  }
++
++  return sessions.filter((s) => {
++    if (!isProjectConversation(s)) return true;
++    return Boolean(s.projectId && !hasConflictingRefs(s) && readable.has(s.projectId));
++  });
++}
+diff --git a/prisma/migrations/20261205120000_add_chat_session_origin_project/migration.sql b/prisma/migrations/20261205120000_add_chat_session_origin_project/migration.sql
+new file mode 100644
+index 0000000..f42c0b1
+--- /dev/null
++++ b/prisma/migrations/20261205120000_add_chat_session_origin_project/migration.sql
+@@ -0,0 +1,38 @@
++-- Slice 0: durable project origin for chat sessions.
++-- Additive and rollback-safe: older application builds ignore the column. The trigger keeps
++-- the marker correct for old writers during a mixed-version rollout and across project
++-- deletion (ChatSession.projectId is ON DELETE SET NULL).
++
++ALTER TABLE "ChatSession" ADD COLUMN "originProjectId" TEXT;
++
++CREATE INDEX "ChatSession_originProjectId_idx" ON "ChatSession"("originProjectId");
++
++-- Backfill: fill only MISSING markers for currently linked sessions. Never overwrites.
++UPDATE "ChatSession"
++SET "originProjectId" = "projectId"
++WHERE "projectId" IS NOT NULL
++  AND "originProjectId" IS NULL;
++
++-- First-write-wins. Once a marker is set it is never changed or cleared, including by the
++-- referential SET NULL action on project deletion (which fires this trigger as an UPDATE).
++CREATE OR REPLACE FUNCTION chat_session_preserve_origin_project() RETURNS trigger AS $$
++BEGIN
++  IF TG_OP = 'INSERT' THEN
++    IF NEW."originProjectId" IS NULL AND NEW."projectId" IS NOT NULL THEN
++      NEW."originProjectId" := NEW."projectId";
++    END IF;
++  ELSE
++    IF OLD."originProjectId" IS NOT NULL THEN
++      NEW."originProjectId" := OLD."originProjectId";
++    ELSIF NEW."originProjectId" IS NULL AND NEW."projectId" IS NOT NULL THEN
++      NEW."originProjectId" := NEW."projectId";
++    END IF;
++  END IF;
++  RETURN NEW;
++END;
++$$ LANGUAGE plpgsql;
++
++CREATE TRIGGER "ChatSession_preserve_origin_project"
++BEFORE INSERT OR UPDATE ON "ChatSession"
++FOR EACH ROW
++EXECUTE FUNCTION chat_session_preserve_origin_project();
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 54588fc..ecd92ee 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -275,6 +275,10 @@ model ChatSession {
+   id        String    @id @default(cuid())
+   userId    String
+   projectId String?
++  // Durable project origin. Plain column, deliberately NO foreign key: it must survive
++  // project deletion (projectId is SetNull). Written with projectId at creation and kept
++  // first-write-wins by a database trigger (see migration 20261205120000).
++  originProjectId String?
+   title     String    @default("New Chat")
+   summary   String?
+   createdAt DateTime  @default(now())
+@@ -287,6 +291,7 @@ model ChatSession {
+   @@index([userId, updatedAt])
+   @@index([userId])
+   @@index([projectId, userId, updatedAt])
++  @@index([originProjectId])
+ }
+ 
+ model Message {
+diff --git a/scripts/sql/chat_session_origin_backfill.sql b/scripts/sql/chat_session_origin_backfill.sql
+new file mode 100644
+index 0000000..a51189d
+--- /dev/null
++++ b/scripts/sql/chat_session_origin_backfill.sql
+@@ -0,0 +1,7 @@
++-- Idempotent re-run of the origin backfill. Run after old application instances have drained.
++-- Fills ONLY missing markers; never overwrites an existing one.
++--   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/sql/chat_session_origin_backfill.sql
++UPDATE "ChatSession"
++SET "originProjectId" = "projectId"
++WHERE "projectId" IS NOT NULL
++  AND "originProjectId" IS NULL;
+diff --git a/scripts/sql/chat_session_origin_verify.sql b/scripts/sql/chat_session_origin_verify.sql
+new file mode 100644
+index 0000000..02212e9
+--- /dev/null
++++ b/scripts/sql/chat_session_origin_verify.sql
+@@ -0,0 +1,40 @@
++-- Verification gate for the Slice 0 rollout. Fails (non-zero exit under ON_ERROR_STOP) when:
++--   * a linked session has no marker, or
++--   * both IDs are present and disagree (these deny project-content access until resolved).
++--   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/sql/chat_session_origin_verify.sql
++\echo 'Linked sessions without a marker:'
++SELECT id, "projectId" FROM "ChatSession" WHERE "projectId" IS NOT NULL AND "originProjectId" IS NULL;
++\echo 'Sessions whose projectId and originProjectId disagree:'
++SELECT id, "projectId", "originProjectId" FROM "ChatSession"
++WHERE "projectId" IS NOT NULL AND "originProjectId" IS NOT NULL AND "projectId" <> "originProjectId";
++\echo 'Historical uncertainty (report confirmed recoveries and unresolved candidates separately):'
++-- Candidates are sessions with no project and no marker. Establish the ACTUAL Beta time of the
++-- project-link migration before using any cutoff; _prisma_migrations holds it when present.
++DO $$
++DECLARE applied timestamptz; total bigint; since bigint;
++BEGIN
++  SELECT count(*) INTO total FROM "ChatSession" WHERE "projectId" IS NULL AND "originProjectId" IS NULL;
++  RAISE NOTICE 'null-project, unmarked sessions (all time): %', total;
++  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
++    EXECUTE $q$SELECT finished_at FROM _prisma_migrations
++               WHERE migration_name = '20260709180000_add_chat_session_project_link'$q$ INTO applied;
++    RAISE NOTICE 'project-link migration actually applied at: %', applied;
++    IF applied IS NOT NULL THEN
++      SELECT count(*) INTO since FROM "ChatSession"
++        WHERE "projectId" IS NULL AND "originProjectId" IS NULL AND "createdAt" >= applied;
++      RAISE NOTICE 'candidate population (null-project, unmarked, created since that time): %', since;
++    END IF;
++  ELSE
++    RAISE NOTICE '_prisma_migrations not found: establish the Beta migration time before choosing a cutoff';
++  END IF;
++END $$;
++DO $$
++DECLARE unmarked int; mismatched int;
++BEGIN
++  SELECT count(*) INTO unmarked FROM "ChatSession" WHERE "projectId" IS NOT NULL AND "originProjectId" IS NULL;
++  SELECT count(*) INTO mismatched FROM "ChatSession"
++    WHERE "projectId" IS NOT NULL AND "originProjectId" IS NOT NULL AND "projectId" <> "originProjectId";
++  IF unmarked > 0 OR mismatched > 0 THEN
++    RAISE EXCEPTION 'origin verification failed: % unmarked, % mismatched', unmarked, mismatched;
++  END IF;
++END $$;
+diff --git a/scripts/sql/rollback_suspend_project_shares.sql b/scripts/sql/rollback_suspend_project_shares.sql
+new file mode 100644
+index 0000000..6c76ca6
+--- /dev/null
++++ b/scripts/sql/rollback_suspend_project_shares.sql
+@@ -0,0 +1,11 @@
++-- Run BEFORE rolling back to any build that predates the Slice 0 access and sharing checks.
++-- A legacy build ignores the origin marker, so public share links to project (and detached
++-- project) conversations would render again. This removes them independently of the build.
++-- It does NOT restore read/send protection for the owner of a detached chat: if that matters,
++-- keep the rollback on the Slice 0 build line, or suspend project chat access until it returns.
++--   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/sql/rollback_suspend_project_shares.sql
++DELETE FROM "SharedChat"
++WHERE "sessionId" IN (
++  SELECT id FROM "ChatSession"
++  WHERE "projectId" IS NOT NULL OR "originProjectId" IS NOT NULL
++);
+diff --git a/scripts/sql/test-chat-session-origin.sh b/scripts/sql/test-chat-session-origin.sh
+new file mode 100755
+index 0000000..2c48c27
+--- /dev/null
++++ b/scripts/sql/test-chat-session-origin.sh
+@@ -0,0 +1,110 @@
++#!/usr/bin/env bash
++# Database persistence test for the Slice 0 origin marker (migration 20261205120000).
++# Needs a Postgres server and a role that can create databases. It builds a throwaway
++# database, applies all migrations before the origin migration, seeds LEGACY rows, applies
++# the origin migration, then asserts the invariants. It never touches an existing database.
++#   PGHOST/PGUSER/PGPASSWORD as usual; optional TEST_DB (default slice0_origin_test)
++set -euo pipefail
++ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
++DB="${TEST_DB:-slice0_origin_test}"
++MIG="$ROOT/prisma/migrations"
++NEW="20261205120000_add_chat_session_origin_project"
++P() { psql -X -q -v ON_ERROR_STOP=1 -d "$DB" "$@"; }
++
++psql -X -q -d postgres -c "DROP DATABASE IF EXISTS \"$DB\"" -c "CREATE DATABASE \"$DB\""
++trap 'psql -X -q -d postgres -c "DROP DATABASE IF EXISTS \"$DB\"" >/dev/null' EXIT
++
++for d in $(ls "$MIG" | grep -v lock | sort); do
++  [ "$d" = "$NEW" ] && continue
++  P -f "$MIG/$d/migration.sql" >/dev/null
++done
++
++# Legacy state: linked, quick, and a session whose project is deleted later.
++P <<'SQL'
++INSERT INTO "User"(id,email,"updatedAt") VALUES ('u1','u1@example.test',now());
++INSERT INTO "Workspace"(id,name,slug,"updatedAt") VALUES ('ws1','W1','w1',now()),('ws2','W2','w2',now());
++INSERT INTO "Project"(id,"workspaceId",name,slug,"updatedAt") VALUES
++  ('p1','ws1','P1','p1',now()),('p2','ws1','P2','p2',now()),('p3','ws2','P3','p3',now());
++INSERT INTO "ChatSession"(id,"userId","projectId","updatedAt") VALUES
++  ('s_linked','u1','p1',now()),('s_quick','u1',NULL,now()),('s_del','u1','p2',now()),('s_ws','u1','p3',now());
++SQL
++
++P -f "$MIG/$NEW/migration.sql" >/dev/null
++
++P <<'SQL'
++DO $$ BEGIN
++  -- A1 backfill fills linked rows, leaves quick chats unmarked
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_linked') IS DISTINCT FROM 'p1' THEN RAISE EXCEPTION 'A1 linked not backfilled'; END IF;
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_quick') IS NOT NULL THEN RAISE EXCEPTION 'A1 quick chat was marked'; END IF;
++END $$;
++SQL
++
++# A2 backfill is idempotent (state checksum unchanged after two re-runs)
++BEFORE=$(P -tAc "SELECT md5(string_agg(id||coalesce(\"originProjectId\",'~'),',' ORDER BY id)) FROM \"ChatSession\"")
++P -f "$ROOT/scripts/sql/chat_session_origin_backfill.sql"
++P -f "$ROOT/scripts/sql/chat_session_origin_backfill.sql"
++AFTER=$(P -tAc "SELECT md5(string_agg(id||coalesce(\"originProjectId\",'~'),',' ORDER BY id)) FROM \"ChatSession\"")
++[ "$BEFORE" = "$AFTER" ] || { echo "A2 backfill not idempotent"; exit 1; }
++
++# Verification passes on a consistent state
++P -f "$ROOT/scripts/sql/chat_session_origin_verify.sql" >/dev/null || { echo "verify should pass on clean state"; exit 1; }
++
++P <<'SQL'
++DO $$ BEGIN
++  -- A4 old writer: insert with projectId only still gets the marker
++  INSERT INTO "ChatSession"(id,"userId","projectId","updatedAt") VALUES ('s_old','u1','p1',now());
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_old') IS DISTINCT FROM 'p1' THEN RAISE EXCEPTION 'A4 old writer unmarked'; END IF;
++
++  -- A5 project deletion: SET NULL on projectId must not clear the marker
++  DELETE FROM "Project" WHERE id='p2';
++  IF (SELECT "projectId" FROM "ChatSession" WHERE id='s_del') IS NOT NULL THEN RAISE EXCEPTION 'A5 projectId not nulled'; END IF;
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_del') IS DISTINCT FROM 'p2' THEN RAISE EXCEPTION 'A5 marker lost on project deletion'; END IF;
++
++  -- A8 workspace cascade (deletes the project) also preserves the marker
++  DELETE FROM "Workspace" WHERE id='ws2';
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_ws') IS DISTINCT FROM 'p3' THEN RAISE EXCEPTION 'A8 marker lost on workspace cascade'; END IF;
++
++  -- A6 marker is immutable: cannot be cleared or rewritten
++  UPDATE "ChatSession" SET "originProjectId" = NULL WHERE id='s_linked';
++  UPDATE "ChatSession" SET "originProjectId" = 'other' WHERE id='s_linked';
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_linked') IS DISTINCT FROM 'p1' THEN RAISE EXCEPTION 'A6 marker mutated'; END IF;
++
++  -- A7 ordinary quick chat stays unmarked across updates
++  UPDATE "ChatSession" SET title='renamed' WHERE id='s_quick';
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_quick') IS NOT NULL THEN RAISE EXCEPTION 'A7 quick chat marked'; END IF;
++
++  -- A9 late linking sets the marker once; a later re-link keeps the first origin
++  UPDATE "ChatSession" SET "projectId"='p1' WHERE id='s_quick';
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_quick') IS DISTINCT FROM 'p1' THEN RAISE EXCEPTION 'A9 late link unmarked'; END IF;
++  INSERT INTO "Project"(id,"workspaceId",name,slug,"updatedAt") VALUES ('p9','ws1','P9','p9',now());
++  UPDATE "ChatSession" SET "projectId"='p9' WHERE id='s_quick';
++  IF (SELECT "originProjectId" FROM "ChatSession" WHERE id='s_quick') IS DISTINCT FROM 'p1' THEN RAISE EXCEPTION 'A9 first origin not preserved'; END IF;
++END $$;
++SQL
++
++# A3 backfill never overwrites; verify flags the disagreement (s_quick: projectId p9 vs origin p1)
++P -f "$ROOT/scripts/sql/chat_session_origin_backfill.sql"
++if P -f "$ROOT/scripts/sql/chat_session_origin_verify.sql" >/dev/null 2>&1; then
++  echo "A3 verify should fail on a mismatched row"; exit 1
++fi
++[ "$(P -tAc "SELECT \"originProjectId\" FROM \"ChatSession\" WHERE id='s_quick'")" = "p1" ] || { echo "A3 backfill overwrote"; exit 1; }
++# Rollback exercise: existing public share links on a detached project chat, a linked project
++# chat and an ordinary quick chat. Suspension must remove the first two and keep the third.
++P <<'SQL'
++INSERT INTO "ChatSession"(id,"userId","projectId","originProjectId","updatedAt") VALUES ('s_gone','u1',NULL,'p_deleted',now());
++INSERT INTO "ChatSession"(id,"userId","updatedAt") VALUES ('s_plain','u1',now());
++INSERT INTO "SharedChat"(id,"sessionId",token) VALUES
++  ('sh_detached','s_gone','t1'),('sh_linked','s_old','t2'),('sh_quick','s_plain','t3');
++SQL
++P -f "$ROOT/scripts/sql/rollback_suspend_project_shares.sql"
++P <<'SQL'
++DO $$ BEGIN
++  IF (SELECT count(*) FROM "SharedChat" WHERE id IN ('sh_detached','sh_linked')) <> 0 THEN
++    RAISE EXCEPTION 'rollback: project share links survived suspension';
++  END IF;
++  IF (SELECT count(*) FROM "SharedChat" WHERE id = 'sh_quick') <> 1 THEN
++    RAISE EXCEPTION 'rollback: quick chat share was removed';
++  END IF;
++END $$;
++SQL
++echo "chat_session origin persistence tests: PASS"
+diff --git a/tests/chatNewRoute.test.ts b/tests/chatNewRoute.test.ts
+index d7499d2..469512c 100644
+--- a/tests/chatNewRoute.test.ts
++++ b/tests/chatNewRoute.test.ts
+@@ -215,6 +215,7 @@ describe("POST /api/chat/new", () => {
+       data: {
+         userId,
+         projectId,
++        originProjectId: projectId,
+         title: "New Chat",
+       },
+     });
+@@ -232,6 +233,15 @@ describe("POST /api/chat/new", () => {
+     expect(db.chatSession.create).not.toHaveBeenCalled();
+   });
+ 
++  it("does not create a chat on an archived project", async () => {
++    db.project.findFirst.mockResolvedValue({ ...projectRow(), status: "ARCHIVED" as const });
++    const { POST } = await import("@/app/api/chat/new/route");
++    const res = await POST(makePostRequest({ projectId }));
++
++    expect(res.status).toBe(403);
++    expect(db.chatSession.create).not.toHaveBeenCalled();
++  });
++
+   it("returns 404 for a cross-workspace project", async () => {
+     db.project.findFirst.mockResolvedValue(null);
+     const { POST } = await import("@/app/api/chat/new/route");
+diff --git a/tests/chatOrchestrator.projectGate.test.ts b/tests/chatOrchestrator.projectGate.test.ts
+new file mode 100644
+index 0000000..486cc34
+--- /dev/null
++++ b/tests/chatOrchestrator.projectGate.test.ts
+@@ -0,0 +1,85 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const m = vi.hoisted(() => ({
++  createChatCompletion: vi.fn(),
++  resolveWorkspaceAccessForUser: vi.fn(),
++  db: {
++    chatSession: { findFirst: vi.fn(), update: vi.fn() },
++    agentConfig: { findFirst: vi.fn() },
++    message: { create: vi.fn(), findMany: vi.fn(), count: vi.fn() },
++  },
++}));
++
++vi.mock("@/lib/db", () => ({ db: m.db }));
++vi.mock("@/lib/openai/client", () => ({
++  createChatCompletion: m.createChatCompletion,
++  resolveModelName: vi.fn((v?: string) => v ?? "model"),
++}));
++vi.mock("@/lib/workspaceAccess", () => ({
++  resolveWorkspaceAccessForUser: m.resolveWorkspaceAccessForUser,
++}));
++
++import { prepareOrchestrator } from "@/lib/orchestration/chatOrchestrator";
++import { ProjectChatUnavailableError, resolveProjectChatAccess } from "@/lib/projectChatGate";
++
++const base = { userId: "u1", sessionId: "s1", agentId: "a1", text: "hello" };
++
++function expectNoWork() {
++  expect(m.resolveWorkspaceAccessForUser).not.toHaveBeenCalled();
++  expect(m.db.chatSession.findFirst).not.toHaveBeenCalled();
++  expect(m.db.agentConfig.findFirst).not.toHaveBeenCalled();
++  expect(m.db.message.create).not.toHaveBeenCalled();
++  expect(m.db.message.findMany).not.toHaveBeenCalled();
++  expect(m.db.chatSession.update).not.toHaveBeenCalled();
++  expect(m.createChatCompletion).not.toHaveBeenCalled();
++}
++
++describe("prepareOrchestrator gate verification", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++  });
++
++  it("refuses to start without a gate result, before any insert, history load, summary or provider call", async () => {
++    await expect(prepareOrchestrator({ ...base } as never)).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    expectNoWork();
++  });
++
++  it("refuses a hand-built gate result", async () => {
++    const forged = { userId: "u1", sessionId: "s1", purpose: "send", mode: "none", projectId: null, actor: null };
++    await expect(prepareOrchestrator({ ...base, projectChatAccess: forged } as never)).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    expectNoWork();
++  });
++
++  it("refuses a gate result issued for a different session or user", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "other", projectId: null, originProjectId: null });
++    const otherSession = await resolveProjectChatAccess({ userId: "u1", sessionId: "other", purpose: "send" });
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: null });
++    const otherUser = await resolveProjectChatAccess({ userId: "u2", sessionId: "s1", purpose: "send" });
++    vi.clearAllMocks();
++
++    await expect(prepareOrchestrator({ ...base, projectChatAccess: otherSession })).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    await expect(prepareOrchestrator({ ...base, projectChatAccess: otherUser })).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    expectNoWork();
++  });
++
++  it("refuses a gate result issued for reading rather than sending", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: null });
++    const readResult = await resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "read" });
++    vi.clearAllMocks();
++    await expect(prepareOrchestrator({ ...base, projectChatAccess: readResult })).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    expectNoWork();
++  });
++
++  it("proceeds past the gate with a valid result for the same user and session", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: null });
++    const ok = await resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" });
++    vi.clearAllMocks();
++    m.resolveWorkspaceAccessForUser.mockResolvedValue({ workspaceId: null, workspaceRole: null, teamId: null });
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", userId: "u1", summary: null });
++    m.db.agentConfig.findFirst.mockResolvedValue({ id: "a1" });
++    // Fails later on workspace authorization, which proves the gate itself let it through.
++    await expect(prepareOrchestrator({ ...base, projectChatAccess: ok })).rejects.toThrow("Unauthorized");
++    expect(m.resolveWorkspaceAccessForUser).toHaveBeenCalled();
++    expect(m.db.message.create).not.toHaveBeenCalled();
++  });
++});
+diff --git a/tests/chatSendImageValidation.test.ts b/tests/chatSendImageValidation.test.ts
+index 6de3cf4..cd6fe5b 100644
+--- a/tests/chatSendImageValidation.test.ts
++++ b/tests/chatSendImageValidation.test.ts
+@@ -6,6 +6,17 @@ const readFile = vi.fn();
+ const prepareOrchestrator = vi.fn();
+ const getGovernedModelsForUser = vi.fn();
+ 
++// Slice 0: these tests cover unrelated send-route behavior for an ordinary quick chat, and
++// the orchestrator is mocked, so the gate resolves to a plain "none" result here. The gate
++// itself is covered by tests/projectChatGate.test.ts and tests/chatSendRoute.projectGate.test.ts.
++vi.mock("@/lib/projectChatGate", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("@/lib/projectChatGate")>();
++  return {
++    ...actual,
++    resolveProjectChatAccess: vi.fn(async () => ({ mode: "none", projectId: null, actor: null })),
++  };
++});
++
+ vi.mock("next/server", () => ({
+   NextResponse: {
+     json: (body: unknown, init?: { status?: number }) => ({
+diff --git a/tests/chatSendRoute.knowledgeInjection.test.ts b/tests/chatSendRoute.knowledgeInjection.test.ts
+index 82a14a8..c06136a 100644
+--- a/tests/chatSendRoute.knowledgeInjection.test.ts
++++ b/tests/chatSendRoute.knowledgeInjection.test.ts
+@@ -25,6 +25,17 @@ const db = {
+   $transaction: vi.fn(),
+ };
+ 
++// Slice 0: these tests cover unrelated send-route behavior for an ordinary quick chat, and
++// the orchestrator is mocked, so the gate resolves to a plain "none" result here. The gate
++// itself is covered by tests/projectChatGate.test.ts and tests/chatSendRoute.projectGate.test.ts.
++vi.mock("@/lib/projectChatGate", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("@/lib/projectChatGate")>();
++  return {
++    ...actual,
++    resolveProjectChatAccess: vi.fn(async () => ({ mode: "none", projectId: null, actor: null })),
++  };
++});
++
+ vi.mock("next/server", () => ({
+   NextResponse: {
+     json: (body: unknown, init?: { status?: number }) => ({
+diff --git a/tests/chatSendRoute.projectGate.test.ts b/tests/chatSendRoute.projectGate.test.ts
+new file mode 100644
+index 0000000..236ba9d
+--- /dev/null
++++ b/tests/chatSendRoute.projectGate.test.ts
+@@ -0,0 +1,183 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const m = vi.hoisted(() => ({
++  getServerSession: vi.fn(),
++  checkRateLimit: vi.fn(),
++  getGovernedModelsForUser: vi.fn(),
++  assertUserWithinSoftTokenLimit: vi.fn(),
++  assertModelAccessForRole: vi.fn(),
++  assertGovernedModelSessionAccessible: vi.fn(),
++  prepareOrchestrator: vi.fn(),
++  streamChatCompletion: vi.fn(),
++  resolveProjectActorForUserId: vi.fn(),
++  readFile: vi.fn(),
++  logJson: vi.fn(),
++  db: {
++    chatSession: { findFirst: vi.fn() },
++    project: { findFirst: vi.fn() },
++    message: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn(), create: vi.fn(), findMany: vi.fn() },
++    $transaction: vi.fn(),
++  },
++}));
++
++vi.mock("next/server", () => ({
++  NextResponse: {
++    json: (body: unknown, init?: { status?: number }) => ({
++      status: init?.status ?? 200,
++      async json() {
++        return body;
++      },
++    }),
++  },
++}));
++vi.mock("next-auth", () => ({ getServerSession: m.getServerSession }));
++vi.mock("fs/promises", () => ({ readFile: m.readFile }));
++vi.mock("@/lib/rateLimit", () => ({ checkRateLimit: m.checkRateLimit }));
++vi.mock("@/lib/usage", () => ({
++  getGovernedModelsForUser: m.getGovernedModelsForUser,
++  assertUserWithinSoftTokenLimit: m.assertUserWithinSoftTokenLimit,
++  assertModelAccessForRole: m.assertModelAccessForRole,
++}));
++vi.mock("@/lib/agentModelGovernance", () => ({
++  assertGovernedModelSessionAccessible: m.assertGovernedModelSessionAccessible,
++}));
++vi.mock("@/lib/orchestration/chatOrchestrator", () => ({
++  applyFirstTurnTitleFallback: vi.fn(),
++  charEstimateFromMessages: vi.fn(() => 42),
++  finalizeAssistantMessage: vi.fn(),
++  prepareOrchestrator: m.prepareOrchestrator,
++}));
++vi.mock("@/lib/openai/client", () => ({
++  LlmRequestFailedError: class extends Error {},
++  streamChatCompletion: m.streamChatCompletion,
++}));
++vi.mock("@/lib/logger", () => ({ logJson: m.logJson }));
++vi.mock("@/lib/sentry", () => ({ captureError: vi.fn() }));
++vi.mock("@/lib/db", () => ({ db: m.db }));
++vi.mock("@/lib/projectActorContext", () => ({
++  resolveProjectActorForUserId: m.resolveProjectActorForUserId,
++}));
++
++const owner = {
++  userId: "user-1",
++  workspaceId: "ws-1",
++  workspaceRole: "OWNER" as const,
++  platformRole: "USER" as const,
++  teamId: null,
++};
++
++async function invoke(payload: Record<string, unknown> = {}) {
++  const { POST } = await import("../app/api/chat/send/route");
++  return POST({
++    signal: { aborted: false, addEventListener: vi.fn() },
++    async json() {
++      return { sessionId: "s1", agentId: "agent-1", text: "Hello", modelRoutingMode: "manual", ...payload };
++    },
++  } as never);
++}
++
++const requestKinds: Array<[string, Record<string, unknown>]> = [
++  ["send", {}],
++  ["regenerate", { regenOfId: "m-1" }],
++  ["retry", { retryOfAssistantMessageId: "m-2" }],
++  ["edit", { editedFromId: "m-3" }],
++];
++
++function expectNothingDownstream() {
++  expect(m.prepareOrchestrator).not.toHaveBeenCalled();
++  expect(m.streamChatCompletion).not.toHaveBeenCalled();
++  expect(m.assertUserWithinSoftTokenLimit).not.toHaveBeenCalled();
++  expect(m.readFile).not.toHaveBeenCalled();
++  expect(m.db.message.findFirst).not.toHaveBeenCalled();
++  expect(m.db.message.findMany).not.toHaveBeenCalled();
++  expect(m.db.message.create).not.toHaveBeenCalled();
++  expect(m.db.$transaction).not.toHaveBeenCalled();
++}
++
++describe("POST /api/chat/send project gate", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    m.getServerSession.mockResolvedValue({ user: { id: "user-1", role: "USER", teamId: null } });
++    m.checkRateLimit.mockResolvedValue({ allowed: true });
++    m.resolveProjectActorForUserId.mockResolvedValue(owner);
++  });
++
++  describe.each(requestKinds)("%s", (_kind, extra) => {
++    it("denies a detached project chat generically before any content lookup or provider call", async () => {
++      m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: "p1" });
++      const res = await invoke(extra);
++      expect(res.status).toBe(404);
++      const body = await res.json();
++      expect(body).toEqual({ error: "This conversation is unavailable.", code: "project_chat_unavailable" });
++      expectNothingDownstream();
++    });
++
++    it("denies after membership or authority is revoked", async () => {
++      m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: "p1", originProjectId: "p1" });
++      m.resolveProjectActorForUserId.mockResolvedValue({ ...owner, workspaceRole: "MEMBER", teamId: "team-a" });
++      const res = await invoke(extra);
++      expect(res.status).toBe(404);
++      expectNothingDownstream();
++    });
++
++    it("denies a project that has been archived", async () => {
++      m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: "p1", originProjectId: "p1" });
++      m.db.project.findFirst.mockResolvedValue({ id: "p1", workspaceId: "ws-1", status: "ARCHIVED", teamAssignments: [] });
++      const res = await invoke(extra);
++      expect(res.status).toBe(404);
++      expectNothingDownstream();
++    });
++
++    it("never reveals project identity in the denial body", async () => {
++      m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: "secret-project" });
++      const res = await invoke(extra);
++      expect(JSON.stringify(await res.json())).not.toContain("secret-project");
++    });
++  });
++
++  it("passes the issued gate result for the exact user and session into the orchestrator", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: null });
++    m.assertUserWithinSoftTokenLimit.mockResolvedValue(undefined);
++    m.getGovernedModelsForUser.mockResolvedValue({ models: [], snapshot: { user: { status: "ok" } } });
++    m.prepareOrchestrator.mockRejectedValue(new Error("stop here"));
++    await invoke();
++    expect(m.prepareOrchestrator).toHaveBeenCalledTimes(1);
++    const arg = m.prepareOrchestrator.mock.calls[0][0];
++    expect(arg.projectChatAccess).toMatchObject({ userId: "user-1", sessionId: "s1", mode: "none" });
++  });
++
++  it("rejects an edit reference that does not belong to this session and user", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: null });
++    m.db.message.findFirst.mockResolvedValue(null);
++    const res = await invoke({ editedFromId: "foreign-message" });
++    expect(res.status).toBe(400);
++    expect(m.db.message.findFirst).toHaveBeenCalledWith(
++      expect.objectContaining({ where: { id: "foreign-message", sessionId: "s1", userId: "user-1" } })
++    );
++    expect(m.prepareOrchestrator).not.toHaveBeenCalled();
++  });
++});
++
++describe("Slice 0 stays active whatever the Slice 1 flag says", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    m.getServerSession.mockResolvedValue({ user: { id: "user-1", role: "USER", teamId: null } });
++    m.checkRateLimit.mockResolvedValue({ allowed: true });
++    m.resolveProjectActorForUserId.mockResolvedValue(owner);
++  });
++
++  it.each([undefined, "false", "true", "0", "1"])("denies a detached project chat with PROJECT_CONTEXT_ENABLED=%s", async (value) => {
++    const previous = process.env.PROJECT_CONTEXT_ENABLED;
++    if (value === undefined) delete process.env.PROJECT_CONTEXT_ENABLED;
++    else process.env.PROJECT_CONTEXT_ENABLED = value;
++    try {
++      m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: null, originProjectId: "p1" });
++      const res = await invoke({ regenOfId: "m-1" });
++      expect(res.status).toBe(404);
++      expectNothingDownstream();
++    } finally {
++      if (previous === undefined) delete process.env.PROJECT_CONTEXT_ENABLED;
++      else process.env.PROJECT_CONTEXT_ENABLED = previous;
++    }
++  });
++});
+diff --git a/tests/projectChatGate.test.ts b/tests/projectChatGate.test.ts
+new file mode 100644
+index 0000000..d4e6f88
+--- /dev/null
++++ b/tests/projectChatGate.test.ts
+@@ -0,0 +1,227 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const { db, resolveProjectActorForUserId, logJson } = vi.hoisted(() => ({
++  db: {
++    chatSession: { findFirst: vi.fn() },
++    project: { findFirst: vi.fn(), findMany: vi.fn() },
++  },
++  resolveProjectActorForUserId: vi.fn(),
++  logJson: vi.fn(),
++}));
++
++vi.mock("@/lib/db", () => ({ db }));
++vi.mock("@/lib/logger", () => ({ logJson }));
++vi.mock("@/lib/projectActorContext", () => ({ resolveProjectActorForUserId }));
++
++import {
++  ProjectChatUnavailableError,
++  assertProjectChatGateResultFor,
++  filterSessionsForProjectAccess,
++  isProjectConversation,
++  resolveProjectChatAccess,
++} from "@/lib/projectChatGate";
++
++const owner = {
++  userId: "u1",
++  workspaceId: "ws-1",
++  workspaceRole: "OWNER" as const,
++  platformRole: "USER" as const,
++  teamId: null,
++};
++const member = { ...owner, workspaceRole: "MEMBER" as const, teamId: "team-a" };
++
++function session(over: Partial<{ projectId: string | null; originProjectId: string | null }> = {}) {
++  return { id: "s1", projectId: null, originProjectId: null, ...over };
++}
++function project(over: Partial<{ id: string; status: string }> = {}) {
++  return { id: "p1", workspaceId: "ws-1", status: "ACTIVE", teamAssignments: [], ...over };
++}
++
++describe("resolveProjectChatAccess", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    resolveProjectActorForUserId.mockResolvedValue(owner);
++  });
++
++  it("raises the generic unavailable error for a missing or foreign-owned session", async () => {
++    db.chatSession.findFirst.mockResolvedValue(null);
++    for (const purpose of ["send", "read"] as const) {
++      await expect(
++        resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose })
++      ).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    }
++    // Ownership is part of the lookup, so a foreign-owned session is the same as a missing one.
++    expect(db.chatSession.findFirst).toHaveBeenCalledWith(
++      expect.objectContaining({ where: { id: "s1", userId: "u1" } })
++    );
++    expect(db.project.findFirst).not.toHaveBeenCalled();
++    expect(resolveProjectActorForUserId).not.toHaveBeenCalled();
++  });
++
++  it("lets an ordinary quick chat through without any project or actor lookup", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session());
++    const result = await resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" });
++    expect(result.mode).toBe("none");
++    expect(db.project.findFirst).not.toHaveBeenCalled();
++    expect(resolveProjectActorForUserId).not.toHaveBeenCalled();
++  });
++
++  it("allows a linked chat for a manager on an active project", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: "p1", originProjectId: "p1" }));
++    db.project.findFirst.mockResolvedValue(project());
++    const result = await resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" });
++    expect(result).toMatchObject({ mode: "project", projectId: "p1", userId: "u1", sessionId: "s1" });
++    expect(db.project.findFirst).toHaveBeenCalledWith(
++      expect.objectContaining({ where: { id: "p1", workspaceId: "ws-1" } })
++    );
++  });
++
++  it("treats a legacy linked chat with no marker as linked", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: "p1", originProjectId: null }));
++    db.project.findFirst.mockResolvedValue(project());
++    await expect(
++      resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" })
++    ).resolves.toMatchObject({ mode: "project" });
++  });
++
++  it("denies a detached project chat (project deleted, no injection ever happened)", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: null, originProjectId: "p1" }));
++    for (const purpose of ["send", "read"] as const) {
++      await expect(
++        resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose })
++      ).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    }
++    expect(db.project.findFirst).not.toHaveBeenCalled();
++  });
++
++  it("denies and logs when projectId and originProjectId disagree", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: "p1", originProjectId: "p2" }));
++    await expect(
++      resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "read" })
++    ).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    expect(logJson).toHaveBeenCalledWith("warn", expect.objectContaining({ status: "origin_discrepancy" }));
++    expect(db.project.findFirst).not.toHaveBeenCalled();
++  });
++
++  it("denies a project that is gone or outside the actor's workspace", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: "p1", originProjectId: "p1" }));
++    db.project.findFirst.mockResolvedValue(null);
++    await expect(
++      resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" })
++    ).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++  });
++
++  it("enforces pilot manager authority independently of project read access", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: "p1", originProjectId: "p1" }));
++    db.project.findFirst.mockResolvedValue(project());
++    resolveProjectActorForUserId.mockResolvedValue(member);
++    await expect(
++      resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "read" })
++    ).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    expect(db.project.findFirst).not.toHaveBeenCalled();
++  });
++
++  it("denies when the actor can no longer be resolved (revoked membership)", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: "p1", originProjectId: "p1" }));
++    resolveProjectActorForUserId.mockRejectedValue(new Error("Forbidden"));
++    await expect(
++      resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" })
++    ).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++  });
++
++  it("blocks sends on an archived project but follows the archive-view option for reads", async () => {
++    db.chatSession.findFirst.mockResolvedValue(session({ projectId: "p1", originProjectId: "p1" }));
++    db.project.findFirst.mockResolvedValue(project({ status: "ARCHIVED" }));
++    await expect(
++      resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" })
++    ).rejects.toBeInstanceOf(ProjectChatUnavailableError);
++    await expect(
++      resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "read" })
++    ).resolves.toMatchObject({ mode: "project" });
++  });
++
++  it("uses one generic error for every denial", async () => {
++    const messages = new Set<string>();
++    const cases = [
++      session({ projectId: null, originProjectId: "p1" }),
++      session({ projectId: "p1", originProjectId: "p2" }),
++      session({ projectId: "p1", originProjectId: "p1" }),
++    ];
++    for (const row of cases) {
++      db.chatSession.findFirst.mockResolvedValue(row);
++      db.project.findFirst.mockResolvedValue(null);
++      try {
++        await resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" });
++      } catch (error) {
++        messages.add((error as Error).message);
++      }
++    }
++    expect(messages.size).toBe(1);
++  });
++});
++
++describe("assertProjectChatGateResultFor", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    db.chatSession.findFirst.mockResolvedValue(session());
++  });
++
++  it("accepts only the result issued for the same user, session and purpose", async () => {
++    const result = await resolveProjectChatAccess({ userId: "u1", sessionId: "s1", purpose: "send" });
++    expect(() => assertProjectChatGateResultFor(result, { userId: "u1", sessionId: "s1", purpose: "send" })).not.toThrow();
++    expect(() => assertProjectChatGateResultFor(result, { userId: "u2", sessionId: "s1" })).toThrow(ProjectChatUnavailableError);
++    expect(() => assertProjectChatGateResultFor(result, { userId: "u1", sessionId: "s2" })).toThrow(ProjectChatUnavailableError);
++    expect(() => assertProjectChatGateResultFor(result, { userId: "u1", sessionId: "s1", purpose: "read" })).toThrow(ProjectChatUnavailableError);
++  });
++
++  it("rejects missing and hand-built results", () => {
++    expect(() => assertProjectChatGateResultFor(undefined, { userId: "u1", sessionId: "s1" })).toThrow(ProjectChatUnavailableError);
++    const forged = { userId: "u1", sessionId: "s1", purpose: "send", mode: "none", projectId: null, actor: null };
++    expect(() => assertProjectChatGateResultFor(forged as never, { userId: "u1", sessionId: "s1" })).toThrow(ProjectChatUnavailableError);
++  });
++});
++
++describe("filterSessionsForProjectAccess", () => {
++  const quick = { id: "q", projectId: null, originProjectId: null };
++  const linked = { id: "l", projectId: "p1", originProjectId: "p1" };
++  const detached = { id: "d", projectId: null, originProjectId: "p9" };
++  const conflict = { id: "c", projectId: "p1", originProjectId: "p2" };
++  const archived = { id: "a", projectId: "p3", originProjectId: "p3" };
++  const foreign = { id: "f", projectId: "p4", originProjectId: "p4" };
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++    resolveProjectActorForUserId.mockResolvedValue(owner);
++  });
++
++  it("returns quick-only lists untouched with no lookups", async () => {
++    const list = [quick];
++    await expect(filterSessionsForProjectAccess("u1", list)).resolves.toBe(list);
++    expect(resolveProjectActorForUserId).not.toHaveBeenCalled();
++  });
++
++  it("keeps quick chats and readable project chats, drops detached, conflicting and unreadable ones", async () => {
++    db.project.findMany.mockResolvedValue([
++      project({ id: "p1" }),
++      project({ id: "p3", status: "ARCHIVED" }),
++    ]);
++    const result = await filterSessionsForProjectAccess("u1", [quick, linked, detached, conflict, archived, foreign]);
++    expect(result.map((s) => s.id)).toEqual(["q", "l", "a"]);
++    expect(db.project.findMany).toHaveBeenCalledWith(
++      expect.objectContaining({ where: { id: { in: ["p1", "p3", "p4"] }, workspaceId: "ws-1" } })
++    );
++  });
++
++  it("falls back to quick chats only when the actor lacks pilot authority", async () => {
++    resolveProjectActorForUserId.mockResolvedValue(member);
++    const result = await filterSessionsForProjectAccess("u1", [quick, linked, detached]);
++    expect(result.map((s) => s.id)).toEqual(["q"]);
++    expect(db.project.findMany).not.toHaveBeenCalled();
++  });
++
++  it("isProjectConversation recognizes both references", () => {
++    expect(isProjectConversation(quick)).toBe(false);
++    expect(isProjectConversation(linked)).toBe(true);
++    expect(isProjectConversation(detached)).toBe(true);
++  });
++});
+diff --git a/tests/projectChatSessionEntryPoints.test.ts b/tests/projectChatSessionEntryPoints.test.ts
+new file mode 100644
+index 0000000..e8d69ab
+--- /dev/null
++++ b/tests/projectChatSessionEntryPoints.test.ts
+@@ -0,0 +1,244 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const m = vi.hoisted(() => ({
++  requireUserIdWithWorkspace: vi.fn(),
++  resolveProjectActorForUserId: vi.fn(),
++  notFound: vi.fn(() => {
++    throw new Error("NEXT_NOT_FOUND");
++  }),
++  db: {
++    chatSession: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn() },
++    project: { findFirst: vi.fn(), findMany: vi.fn() },
++    message: { findMany: vi.fn() },
++    sharedChat: { create: vi.fn(), findFirst: vi.fn() },
++  },
++}));
++
++vi.mock("next/server", () => ({
++  NextResponse: {
++    json: (body: unknown, init?: { status?: number }) => ({
++      status: init?.status ?? 200,
++      async json() {
++        return body;
++      },
++    }),
++  },
++}));
++vi.mock("next/navigation", () => ({ notFound: m.notFound }));
++vi.mock("react-markdown", () => ({ default: () => null }));
++vi.mock("@/lib/db", () => ({ db: m.db }));
++vi.mock("@/lib/logger", () => ({ logJson: vi.fn() }));
++vi.mock("@/lib/projectActorContext", () => ({ resolveProjectActorForUserId: m.resolveProjectActorForUserId }));
++vi.mock("@/lib/auth", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("@/lib/auth")>();
++  return { ...actual, requireUserIdWithWorkspace: m.requireUserIdWithWorkspace };
++});
++
++const owner = {
++  userId: "u1",
++  workspaceId: "ws-1",
++  workspaceRole: "OWNER" as const,
++  platformRole: "USER" as const,
++  teamId: null,
++};
++const detached = { id: "s1", projectId: null, originProjectId: "p1" };
++const quick = { id: "s1", projectId: null, originProjectId: null };
++
++function req(url: string, body?: unknown) {
++  const u = new URL(url);
++  return { nextUrl: u, async json() { return body; } } as never;
++}
++
++beforeEach(() => {
++  vi.clearAllMocks();
++  m.requireUserIdWithWorkspace.mockResolvedValue({ userId: "u1" });
++  m.resolveProjectActorForUserId.mockResolvedValue(owner);
++});
++
++describe("GET /api/chat/history", () => {
++  it("denies reopening a detached project chat before any message query", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue(detached);
++    const { GET } = await import("../app/api/chat/history/route");
++    const res = await GET(req("http://x/api/chat/history?sessionId=s1"));
++    expect(res.status).toBe(404);
++    expect(await res.json()).toEqual({ error: "This conversation is unavailable.", code: "project_chat_unavailable" });
++    expect(m.db.message.findMany).not.toHaveBeenCalled();
++  });
++
++  it("still opens an ordinary quick chat", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue(quick);
++    m.db.message.findMany.mockResolvedValue([]);
++    const { GET } = await import("../app/api/chat/history/route");
++    const res = await GET(req("http://x/api/chat/history?sessionId=s1"));
++    expect(res.status).toBe(200);
++    expect(m.db.message.findMany).toHaveBeenCalledTimes(1);
++  });
++
++  it("returns the identical generic 404 for missing, foreign-owned and inaccessible sessions", async () => {
++    const { GET } = await import("../app/api/chat/history/route");
++    const bodies: unknown[] = [];
++
++    // missing and foreign-owned: the owner-scoped lookup finds nothing
++    m.db.chatSession.findFirst.mockResolvedValue(null);
++    const missing = await GET(req("http://x/api/chat/history?sessionId=nope"));
++    expect(missing.status).toBe(404);
++    bodies.push(await missing.json());
++    expect(m.db.chatSession.findFirst).toHaveBeenCalledWith(
++      expect.objectContaining({ where: { id: "nope", userId: "u1" } })
++    );
++
++    // inaccessible: detached project chat
++    m.db.chatSession.findFirst.mockResolvedValue(detached);
++    const denied = await GET(req("http://x/api/chat/history?sessionId=s1"));
++    expect(denied.status).toBe(404);
++    bodies.push(await denied.json());
++
++    // inaccessible: project exists but the actor lost pilot authority
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: "p1", originProjectId: "p1" });
++    m.resolveProjectActorForUserId.mockResolvedValue({ ...owner, workspaceRole: "MEMBER", teamId: "team-a" });
++    const revoked = await GET(req("http://x/api/chat/history?sessionId=s1"));
++    expect(revoked.status).toBe(404);
++    bodies.push(await revoked.json());
++
++    expect(bodies[0]).toEqual({ error: "This conversation is unavailable.", code: "project_chat_unavailable" });
++    expect(bodies[1]).toEqual(bodies[0]);
++    expect(bodies[2]).toEqual(bodies[0]);
++    expect(m.db.message.findMany).not.toHaveBeenCalled();
++  });
++
++  it("returns 200 with an empty list for an accessible chat that has no messages", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue(quick);
++    m.db.message.findMany.mockResolvedValue([]);
++    const { GET } = await import("../app/api/chat/history/route");
++    const res = await GET(req("http://x/api/chat/history?sessionId=s1"));
++    expect(res.status).toBe(200);
++    expect(await res.json()).toEqual({ messages: [] });
++  });
++
++  it("returns 200 with an empty list for an accessible, linked project chat with no messages", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue({ id: "s1", projectId: "p1", originProjectId: "p1" });
++    m.db.project.findFirst.mockResolvedValue({ id: "p1", workspaceId: "ws-1", status: "ACTIVE", teamAssignments: [] });
++    m.db.message.findMany.mockResolvedValue([]);
++    const { GET } = await import("../app/api/chat/history/route");
++    const res = await GET(req("http://x/api/chat/history?sessionId=s1"));
++    expect(res.status).toBe(200);
++    expect(await res.json()).toEqual({ messages: [] });
++  });
++
++  it("omits detached and unreadable project chats from the session list and search", async () => {
++    m.db.chatSession.findMany.mockResolvedValue([
++      { id: "q", projectId: null, originProjectId: null },
++      { id: "d", projectId: null, originProjectId: "p9" },
++      { id: "l", projectId: "p1", originProjectId: "p1" },
++    ]);
++    m.db.project.findMany.mockResolvedValue([{ id: "p1", workspaceId: "ws-1", status: "ACTIVE", teamAssignments: [] }]);
++    const { GET } = await import("../app/api/chat/history/route");
++    const res = await GET(req("http://x/api/chat/history?search=campaign"));
++    const body = await res.json();
++    expect(body.sessions.map((s: { id: string }) => s.id)).toEqual(["q", "l"]);
++  });
++});
++
++describe("POST /api/chat/share", () => {
++  it.each([
++    ["linked", { id: "s1", projectId: "p1", originProjectId: "p1" }],
++    ["detached", detached],
++  ])("blocks sharing a %s project conversation", async (_name, row) => {
++    m.db.chatSession.findFirst.mockResolvedValue(row);
++    const { POST } = await import("../app/api/chat/share/route");
++    const res = await POST(req("http://x/api/chat/share", { sessionId: "s1" }));
++    expect(res.status).toBe(403);
++    expect(m.db.sharedChat.create).not.toHaveBeenCalled();
++  });
++
++  it("still shares an ordinary quick chat", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue(quick);
++    m.db.sharedChat.create.mockResolvedValue({ id: "sh1", token: "t" });
++    const { POST } = await import("../app/api/chat/share/route");
++    const res = await POST(req("http://x/api/chat/share", { sessionId: "s1" }));
++    expect(res.status).toBe(200);
++    expect(m.db.sharedChat.create).toHaveBeenCalledTimes(1);
++  });
++});
++
++describe("share page", () => {
++  const props = { params: { id: "sh1" }, searchParams: { token: "t" } };
++
++  function containsKey(value: unknown, key: string): boolean {
++    if (!value || typeof value !== "object") return false;
++    return Object.entries(value as Record<string, unknown>).some(
++      ([k, v]) => k === key || containsKey(v, key)
++    );
++  }
++
++  it.each([
++    ["linked", { projectId: "p1", originProjectId: "p1" }],
++    ["detached", { projectId: null, originProjectId: "p1" }],
++  ])("refuses a %s project conversation before any message is queried", async (_name, refs) => {
++    m.db.sharedChat.findFirst.mockResolvedValue({
++      id: "sh1",
++      session: { id: "s1", title: "T", ...refs },
++    });
++    const { default: SharePage } = await import("../app/share/[id]/page");
++    await expect(SharePage(props)).rejects.toThrow("NEXT_NOT_FOUND");
++
++    // The share lookup never asks for messages, and no message query is made at all.
++    expect(m.db.sharedChat.findFirst).toHaveBeenCalledTimes(1);
++    const lookupArgs = m.db.sharedChat.findFirst.mock.calls[0][0];
++    expect(containsKey(lookupArgs, "messages")).toBe(false);
++    expect(containsKey(lookupArgs, "include")).toBe(false);
++    expect(m.db.message.findMany).not.toHaveBeenCalled();
++  });
++
++  it("does not query messages for an unknown, expired or mismatched token", async () => {
++    m.db.sharedChat.findFirst.mockResolvedValue(null);
++    const { default: SharePage } = await import("../app/share/[id]/page");
++    await expect(SharePage(props)).rejects.toThrow("NEXT_NOT_FOUND");
++    expect(m.db.message.findMany).not.toHaveBeenCalled();
++  });
++
++  it("still opens an ordinary shared quick chat, reading messages only after the origin check", async () => {
++    m.db.sharedChat.findFirst.mockResolvedValue({
++      id: "sh1",
++      session: { id: "s1", title: "T", projectId: null, originProjectId: null },
++    });
++    m.db.message.findMany.mockResolvedValue([{ id: "m1", role: "user", content: "hello" }]);
++    const { default: SharePage } = await import("../app/share/[id]/page");
++    await expect(SharePage(props)).resolves.toBeTruthy();
++
++    expect(m.db.message.findMany).toHaveBeenCalledWith({
++      where: { sessionId: "s1" },
++      orderBy: { createdAt: "asc" },
++    });
++    expect(m.db.sharedChat.findFirst.mock.invocationCallOrder[0]).toBeLessThan(
++      m.db.message.findMany.mock.invocationCallOrder[0]
++    );
++  });
++});
++
++describe("PATCH /api/chat/title", () => {
++  it("denies renaming a detached project chat", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue(detached);
++    const { PATCH } = await import("../app/api/chat/title/route");
++    const res = await PATCH(req("http://x/api/chat/title", { sessionId: "s1", title: "x" }));
++    expect(res.status).toBe(404);
++    expect(m.db.chatSession.update).not.toHaveBeenCalled();
++  });
++
++  it("returns the same generic 404 for a missing or foreign-owned session", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue(null);
++    const { PATCH } = await import("../app/api/chat/title/route");
++    const res = await PATCH(req("http://x/api/chat/title", { sessionId: "nope", title: "x" }));
++    expect(res.status).toBe(404);
++    expect(await res.json()).toEqual({ error: "This conversation is unavailable.", code: "project_chat_unavailable" });
++    expect(m.db.chatSession.update).not.toHaveBeenCalled();
++  });
++
++  it("still renames an ordinary quick chat", async () => {
++    m.db.chatSession.findFirst.mockResolvedValue(quick);
++    m.db.chatSession.update.mockResolvedValue({ id: "s1", title: "x" });
++    const { PATCH } = await import("../app/api/chat/title/route");
++    const res = await PATCH(req("http://x/api/chat/title", { sessionId: "s1", title: "x" }));
++    expect(res.status).toBe(200);
++  });
++});
